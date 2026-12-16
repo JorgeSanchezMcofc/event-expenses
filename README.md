@@ -94,6 +94,10 @@ Say FY 27-28, when Finance sends the coded budget:
 6. After 9/30, add the year's actuals from Finance's September income statement (YTD column) to **History** with Type `Actual`.
 7. On the dashboard, click **Refresh revenue** to pull the new revenue sheets.
 
+## Demo
+
+`/demo/` (<https://eventexpenses.jorgesanchez.me/demo/>) is a public copy of the app for showing it to people. It needs no sign-in and never talks to the Sheet: `demo/demo-api.js` runs the real `apps-script/Code.gs` in the browser against the made-up events and numbers in `demo/demo-data.js`. Expenses added there live only in that browser tab and reset on reload.
+
 ## Local testing
 
 The tests run the real `Code.gs` in Node against a JSON copy of the Sheet. Building that copy is a one-off export. **It contains real data, so keep it out of the repo** (`.gitignore` covers `test/fixture*.json`).
