@@ -280,6 +280,7 @@ tr.cancelled td.amt { text-decoration: line-through; }
 .report-grid > * { min-width: 0; }
 .summary-table th { background: #fff; color: var(--ink); font-size: .8rem; }
 .summary-table td:first-child { font-weight: 500; white-space: nowrap; }
+.summary-table .sub-line { font-weight: 400; white-space: normal; }
 .chart-box { position: relative; height: 300px; }
 .card > .chart-box { margin: -.25rem 0; }
 .rt { margin-top: 1.25rem; }

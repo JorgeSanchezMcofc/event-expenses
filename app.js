@@ -41,6 +41,7 @@
     fys: [],
     catalog: {},     // fy -> catalog response
     summary: {},     // fy -> summary response (all tracked events)
+    booked: {},      // fy -> { rev, exp }: both sides of Budgets, for the report's Actual row
     event: sessionGet('eet_event') || '',
     charts: [],
     nav: 0
@@ -82,6 +83,11 @@
   function periodLabel(p) {
     var m = /^(\d{4})-(\d{2})/.exec(p || '');
     return m ? MONTHS[+m[2] - 1] + ' ' + m[1] : String(p || '');
+  }
+  // "2026-12-10" → "Dec 10, 2026"
+  function dayLabel(d) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})/.exec(d || '');
+    return m ? MONTHS[+m[2] - 1] + ' ' + (+m[3]) + ', ' + m[1] : String(d || '');
   }
   /** What Finance has booked for an event so far this FY, from Beto's latest income statement. */
   function finLine(f, kind, estimate) {
@@ -171,7 +177,7 @@
 
   function signOut() {
     if (window.google && google.accounts && google.accounts.id) google.accounts.id.disableAutoSelect();
-    state.catalog = {}; state.summary = {};
+    state.catalog = {}; state.summary = {}; state.booked = {};
     showSignIn('Signed out.');
   }
 
@@ -199,7 +205,13 @@
     if (!force && state.summary[fy]) return Promise.resolve(state.summary[fy]);
     return api('summary', { fy: fy }).then(function (s) { state.summary[fy] = s; return s; });
   }
-  function invalidate(fy) { delete state.summary[fy]; }
+  // What is already booked for every event: the Sage detail, or Finance YTD in years without it (same source as Budgets).
+  function getBooked(fy) {
+    if (state.booked[fy]) return Promise.resolve(state.booked[fy]);
+    return Promise.all([api('budgets', { fy: fy, side: 'Revenue' }), api('budgets', { fy: fy, side: 'Expense' })])
+      .then(function (r) { state.booked[fy] = { rev: r[0], exp: r[1] }; return state.booked[fy]; });
+  }
+  function invalidate(fy) { delete state.summary[fy]; delete state.booked[fy]; }
 
   /* ------------------------------------------------------------ shell */
 
@@ -709,7 +721,7 @@
   function refreshRevenue() {
     toast('Reading revenue sheets…', 10000);
     api('refreshRevenue', {}).then(function (r) {
-      state.summary = {};
+      state.summary = {}; state.booked = {};
       toast('Revenue refreshed: ' + r.rows + ' rows from ' + r.sheets + ' sheets' + (r.errors.length ? ' · ' + r.errors.length + ' error(s)' : ''), 6000);
       if (r.errors.length) console.warn(r.errors);
       route();
@@ -1004,20 +1016,37 @@
     }).catch(showError);
   }
 
+  // The report's Actual row, or null when that FY has no Sage detail and no Finance statement.
+  // A side with no account of its own keeps the tracker's number, and the footnote says so.
+  function actualRow(booked, e) {
+    if (!booked) return null;
+    var own = function (d) { return d.accounts.filter(function (a) { return a.eventId === e.eventId && a.actual !== null; })[0]; };
+    var rev = own(booked.rev), exp = own(booked.exp);
+    if (!rev && !exp) return null;
+    var through = [booked.rev, booked.exp].map(function (d) { return d.actuals ? d.actuals.through : ''; }).sort()[1];
+    var fin = booked.rev.finance || booked.exp.finance;
+    return { label: 'ACTUAL FY ' + state.fy, rev: rev ? rev.actual : e.revenue.estimate, exp: exp ? exp.actual : e.expense.est.total,
+      source: through ? 'Sage through ' + dayLabel(through) : 'Finance YTD, ' + periodLabel(fin && fin.period),
+      noAcct: !rev && e.revenue.estimate ? 'revenue' : !exp && e.expense.est.total ? 'expense' : '' };
+  }
+
   function drawReport() {
     var nav = state.nav; // async callbacks below stop if the user navigates away
     destroyCharts();
     var body = $('#rp-body');
     if (!state.event) { body.innerHTML = '<div class="empty">Pick an event.</div>'; return; }
     body.innerHTML = '<div class="loading">Building report…</div>';
-    eventSummary(state.fy, state.event).then(function (e) { if (nav !== state.nav) return;
+    var booked = getBooked(state.fy).catch(function () { return null; }); // without it the report just has no Actual row
+    Promise.all([eventSummary(state.fy, state.event), booked]).then(function (res) { if (nav !== state.nav) return;
+      var e = res[0];
       if (!e) { body.innerHTML = '<div class="empty">No data for this event in FY ' + esc(state.fy) + '.</div>'; return; }
-      var x = e.expense, r = e.revenue;
+      var x = e.expense, r = e.revenue, actual = actualRow(res[1], e);
       var rows = [
         { label: 'FY ' + e.prior.fy + ' ACTUAL', rev: e.prior.revenue, exp: e.prior.expenditures },
         { label: 'BUDGET FY ' + state.fy, rev: r.budget, exp: x.target },
         { label: 'ESTIMATE FY ' + state.fy, rev: r.estimate, exp: x.est.total }
       ];
+      if (actual) rows.push(actual);
       rows.forEach(function (o) { o.profit = o.rev === null || o.exp === null ? null : o.rev - o.exp; });
       var revRows = e.revenueCategories.slice().sort(function (a, b) { return b.budget - a.budget || b.estimate - a.estimate; });
       var expRows = e.categories.slice().sort(function (a, b) { return b.budget - a.budget || b.estimate - a.estimate; });
@@ -1028,7 +1057,7 @@
         (e.date ? '<div class="report-sub" style="font-size:1rem">' + esc(e.date) + '</div>' : '') + '</div>' +
         '<div class="muted" style="text-align:right">FY ' + esc(state.fy) + '<br>Expense ' + esc(e.expAcct || '—') + ' · Revenue ' + esc(e.revAcct || '—') + '</div></div>';
       var summary = '<div><div class="table-wrap"><table class="summary-table"><thead><tr><th></th><th class="num">Revenue</th><th class="num">Expenditures</th><th class="num">Profit</th></tr></thead><tbody>' +
-        rows.map(function (o) { return '<tr><td>' + esc(o.label) + '</td>' + moneyCell(o.rev) + moneyCell(o.exp) + moneyCell(o.profit) + '</tr>'; }).join('') + '</tbody></table></div>' +
+        rows.map(function (o) { return '<tr><td>' + esc(o.label) + (o.source ? '<div class="sub-line">' + esc(o.source) + '</div>' : '') + '</td>' + moneyCell(o.rev) + moneyCell(o.exp) + moneyCell(o.profit) + '</tr>'; }).join('') + '</tbody></table></div>' +
         (adj ? '<p class="muted" style="font-size:.85rem;margin:.5rem 0 0">Budget expenditures use the adjusted target (' + money(x.target) + '); Finance\'s official budget is ' + money(x.budget) + '.</p>' : '') + '</div>';
       var revTable = '<div class="rt revenue"><div class="cap">REVENUE</div><div class="table-wrap" style="border-radius:0 var(--radius) var(--radius) var(--radius)"><table><thead><tr><th>Description</th><th class="num">Budget</th><th class="num">Estimate</th><th class="num">Difference</th></tr></thead><tbody>' +
         (revRows.length ? revRows.map(function (o) { return '<tr><td>' + esc(o.cat.toUpperCase()) + '</td>' + moneyCell(o.budget, true) + moneyCell(o.estimate, true) + moneyCell(o.estimate - o.budget, true) + '</tr>'; }).join('')
@@ -1044,8 +1073,10 @@
         moneyCell(sum(expRows, 'estimate') - sum(expRows, adj ? 'target' : 'budget'), true) + '</tr></tfoot></table></div>' +
         (adj && x.adjustmentNote ? '<div class="adj-note notice"><b>Adjusted target:</b> ' + esc(x.adjustmentNote) + '</div>' : '') + '</div>';
       body.innerHTML = '<div class="report" id="report">' + head + '<div class="report-grid">' + summary + '<div class="chart-box"><canvas id="rp-chart" aria-label="Revenue, expenditures and profit"></canvas></div></div>' +
-        revTable + expTable + '<p class="muted" style="font-size:.8rem;margin-top:1rem">Estimates exclude cancelled items. Revenue estimate comes from the event\'s revenue sheet. Generated ' + esc(new Date().toLocaleString()) + '.</p></div>';
-      drawGroupedChart($('#rp-chart'), rows.map(function (o) { return o.label; }), rows);
+        revTable + expTable + '<p class="muted" style="font-size:.8rem;margin-top:1rem">Estimates exclude cancelled items. Revenue estimate comes from the event\'s revenue sheet. ' +
+        (actual ? 'Actual is what Finance has booked so far, so it can still change. ' : '') +
+        (actual && actual.noAcct ? 'This event has no ' + actual.noAcct + ' account in Sage, so its actual ' + actual.noAcct + ' is the tracker\'s. ' : '') + 'Generated ' + esc(new Date().toLocaleString()) + '.</p></div>';
+      drawGroupedChart($('#rp-chart'), rows.map(function (o) { return o.label; }), rows, actual ? 12 : 0);
       var pdf = $('#rp-pdf'), csv = $('#rp-csv');
       pdf.disabled = false; csv.disabled = false;
       pdf.onclick = function () { downloadPdf(e); };
@@ -1053,7 +1084,8 @@
     }).catch(function (err) { body.innerHTML = '<div class="notice warn">' + esc(err.message) + '</div>'; });
   }
 
-  function drawGroupedChart(canvas, labels, rows) {
+  // padRight keeps the last bar's label from being cut off on phones when there are four groups.
+  function drawGroupedChart(canvas, labels, rows, padRight) {
     if (!window.Chart) return;
     var ds = function (label, key, color) {
       return { label: label, data: rows.map(function (o) { return o[key] === null ? null : Math.round(o[key]); }), backgroundColor: color, borderRadius: 3, maxBarThickness: 46 };
@@ -1062,7 +1094,7 @@
       type: 'bar',
       data: { labels: labels, datasets: [ds('REVENUE', 'rev', COLORS.revenue), ds('EXPENDITURES', 'exp', COLORS.expenditures), ds('PROFIT', 'profit', COLORS.profit)] },
       options: {
-        responsive: true, maintainAspectRatio: false, animation: false,
+        responsive: true, maintainAspectRatio: false, animation: false, layout: { padding: { right: padRight || 0 } },
         plugins: { legend: { position: 'bottom', labels: { font: { family: 'Roboto' }, boxWidth: 14 } },
           tooltip: { callbacks: { label: function (c) { return c.dataset.label + ': ' + money(c.parsed.y); } } } },
         scales: { y: { beginAtZero: true, ticks: { callback: function (v) { return money(v); }, font: { family: 'Roboto' } }, grid: { color: '#eef1f5' } },
@@ -1123,7 +1155,7 @@
     var n = function (v) { return v === null || v === undefined ? '' : (Math.round(v * 100) / 100).toFixed(2); };
     var out = [['Event', e.name], ['FY', state.fy], ['Expense account', e.expAcct], ['Revenue account', e.revAcct], ['Attendees', e.attendees], []];
     out.push(['Summary', 'Revenue', 'Expenditures', 'Profit']);
-    rows.forEach(function (o) { out.push([o.label, n(o.rev), n(o.exp), n(o.profit)]); });
+    rows.forEach(function (o) { out.push([o.label + (o.source ? ' (' + o.source + ')' : ''), n(o.rev), n(o.exp), n(o.profit)]); });
     out.push([], ['Revenue', 'Budget', 'Estimate', 'Difference']);
     revRows.forEach(function (o) { out.push([o.cat, n(o.budget), n(o.estimate), n(o.estimate - o.budget)]); });
     out.push([], adj ? ['Expenditures', 'Budget', 'Adjusted target', 'Estimate', 'Difference'] : ['Expenditures', 'Budget', 'Estimate', 'Difference']);
